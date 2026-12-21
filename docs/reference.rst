@@ -218,6 +218,26 @@ of the indicated groups. :setting:`AUTH_LDAP_MIRROR_GROUPS` is ignored in this
 case.
 
 
+.. setting:: AUTH_LDAP_PASSWORD_POLICY_CONTROL
+
+AUTH_LDAP_PASSWORD_POLICY_CONTROL
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Default: ``False``
+
+If ``True``, the password policy request control
+(`draft-behera-ldap-password-policy`_) is sent with the authenticating user's
+bind and with :meth:`~django_auth_ldap.backend.LDAPBackend.change_password`.
+The information the server returns, such as an expired password or the number
+of grace logins left, is sent with the
+:data:`django_auth_ldap.backend.password_policy` signal. A bind that the server
+accepts with ``changeAfterReset`` or ``passwordExpired`` fails authentication,
+because the server only allows a password change on that connection. See
+:doc:`passwords`.
+
+.. _draft-behera-ldap-password-policy: https://datatracker.ietf.org/doc/html/draft-behera-ldap-password-policy
+
+
 .. setting:: AUTH_LDAP_PERMIT_EMPTY_PASSWORD
 
 AUTH_LDAP_PERMIT_EMPTY_PASSWORD
@@ -601,9 +621,63 @@ Backend
     the authentication. If instead you wish to propagate the error to up
     application code, then raise an exception from the signal handler.
 
+.. data:: password_policy
+
+    This is a Django signal that is sent when
+    :setting:`AUTH_LDAP_PASSWORD_POLICY_CONTROL` is enabled and the server
+    returned password policy information for the authenticating user's bind,
+    whether the bind succeeded or not. It is not sent when the server returned
+    no information. It is sent at bind time, before
+    :setting:`AUTH_LDAP_REQUIRE_GROUP` and :setting:`AUTH_LDAP_DENY_GROUP` are
+    checked. The signal has three keyword arguments:
+
+    - ``ldap_user``: the LDAP user object being authenticated.
+    - ``request``: the Django request object associated with the
+      authentication attempt (if available) or ``None``.
+    - ``policy``: a :class:`~django_auth_ldap.backend.PasswordPolicy`.
+
+    The sender is the :class:`~django_auth_ldap.backend.LDAPBackend` class (or
+    subclass). The same object is also ``user.ldap_user.password_policy`` on the
+    user returned by :func:`~django.contrib.auth.authenticate`. It is not kept
+    across requests, so store what you need in the session.
+
+.. class:: PasswordPolicy
+
+    The password policy information the server returned for one operation.
+
+    .. attribute:: error
+
+        A :class:`~django_auth_ldap.backend.PasswordPolicyError` or ``None``.
+
+    .. attribute:: time_before_expiration
+
+        The number of seconds before the password expires, or ``None``.
+
+    .. attribute:: grace_authns_remaining
+
+        The number of grace logins left after this one, or ``None``.
+
+.. class:: PasswordPolicyError
+
+    An :class:`~enum.IntEnum` of the errors defined by the draft:
+    ``PASSWORD_EXPIRED``, ``ACCOUNT_LOCKED``, ``CHANGE_AFTER_RESET``,
+    ``PASSWORD_MOD_NOT_ALLOWED``, ``MUST_SUPPLY_OLD_PASSWORD``,
+    ``INSUFFICIENT_PASSWORD_QUALITY``, ``PASSWORD_TOO_SHORT``,
+    ``PASSWORD_TOO_YOUNG``, ``PASSWORD_IN_HISTORY`` and ``PASSWORD_TOO_LONG``.
+
+.. exception:: PasswordChangeError
+
+    Raised by :meth:`~django_auth_ldap.backend.LDAPBackend.change_password` when
+    the password could not be changed. Its ``password_policy`` attribute is the
+    :class:`~django_auth_ldap.backend.PasswordPolicy` returned by the server
+    when :setting:`AUTH_LDAP_PASSWORD_POLICY_CONTROL` is enabled, or ``None``.
+    The :exc:`ldap.LDAPError` that caused it, if any, is its ``__cause__``. The
+    message and the cause are for logging, not for showing to users: they can
+    tell an unknown username from a wrong password.
+
 .. class:: LDAPBackend
 
-    :class:`~django_auth_ldap.backend.LDAPBackend` has one method that may be
+    :class:`~django_auth_ldap.backend.LDAPBackend` has two methods that may be
     called directly and several that may be overridden in subclasses.
 
     .. data:: settings_prefix
@@ -626,6 +700,25 @@ Backend
         the LDAP directory with the default credentials and attempts to populate
         the indicated Django user as if they had just logged in.
         :setting:`AUTH_LDAP_ALWAYS_UPDATE_USER` is ignored (assumed ``True``).
+
+    .. method:: change_password(username, old_password, new_password, *, request=None)
+
+        Changes the LDAP password of the given LDAP username (for a logged-in
+        user, ``request.user.ldap_username``). This checks
+        :setting:`AUTH_LDAP_REQUIRE_GROUP` and :setting:`AUTH_LDAP_DENY_GROUP`,
+        binds as the user with ``old_password`` and sends the Password Modify
+        extended operation (:rfc:`3062`), so the server hashes the new password
+        according to its own configuration. Empty passwords are refused without
+        contacting the server. ``request`` is only used as in
+        :func:`~django.contrib.auth.authenticate`, for a callable
+        :setting:`AUTH_LDAP_SERVER_URI` and the
+        :data:`~django_auth_ldap.backend.ldap_error` signal. Raises
+        :exc:`~django_auth_ldap.backend.PasswordChangeError` on failure. The
+        user does not need to be able to log in, so this also works for a user
+        whose password has expired, as long as the server still accepts the
+        bind. This does not go through
+        :func:`~django.contrib.auth.authenticate`, so login throttling doesn't
+        apply. See :doc:`passwords`.
 
     .. method:: get_user_model(self)
 

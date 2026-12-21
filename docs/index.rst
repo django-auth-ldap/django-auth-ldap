@@ -22,6 +22,7 @@ This version is supported all supported version of `Python
 
     install
     authentication
+    passwords
     groups
     users
     permissions

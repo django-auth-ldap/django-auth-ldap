@@ -127,7 +127,7 @@ Direct Attribute Access
 
 If you need to access multi-value attributes or there is some other reason that
 the above is inadequate, you can also access the user's raw LDAP attributes.
-``user.ldap_user`` is an object with four public properties. The group
+``user.ldap_user`` is an object with five public properties. The group
 properties are, of course, only valid if groups are configured.
 
     * ``dn``: The user's distinguished name.
@@ -137,6 +137,11 @@ properties are, of course, only valid if groups are configured.
     * ``group_names``: The set of groups that this user belongs to, as simple
       names. These are the names that will be used if
       :setting:`AUTH_LDAP_MIRROR_GROUPS` is used.
+    * ``password_policy``: The
+      :class:`~django_auth_ldap.backend.PasswordPolicy` the server returned for
+      the login, if :setting:`AUTH_LDAP_PASSWORD_POLICY_CONTROL` is enabled. It
+      is only set on the user returned by
+      :func:`~django.contrib.auth.authenticate`. See :doc:`passwords`.
 
 Python-ldap returns all attribute values as utf8-encoded strings. For
 convenience, this module will try to decode all values into Unicode strings. Any

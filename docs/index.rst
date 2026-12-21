@@ -15,7 +15,7 @@ groups, and permissions.
 This version is supported all supported version of `Python
 <https://www.python.org/downloads/>`_ and `Django
 <https://www.djangoproject.com/download/#supported-versions>`_. It requires
-`python-ldap`_ >= 3.1.
+`python-ldap`_ >= 3.4.2.
 
 .. toctree::
     :maxdepth: 2

@@ -69,6 +69,7 @@ class LDAPSettings:
         "PERMIT_EMPTY_PASSWORD": False,
         "REQUIRE_GROUP": None,
         "NO_NEW_USERS": False,
+        "PASSWORD_POLICY_CONTROL": False,
         "SERVER_URI": "ldap://localhost",
         "START_TLS": False,
         "USER_QUERY_FIELD": None,

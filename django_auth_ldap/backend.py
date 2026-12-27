@@ -41,6 +41,7 @@ Additional classes can be found in the config module next to this one.
 """
 
 import copy
+import enum
 import operator
 import pprint
 import re
@@ -53,6 +54,8 @@ import ldap
 from django.contrib.auth import get_user_model
 from django.core.cache import cache
 from django.core.exceptions import ImproperlyConfigured, ObjectDoesNotExist
+from ldap.controls import DecodeControlTuples
+from ldap.controls.ppolicy import PasswordPolicyControl
 
 from .config import (
     ConfigurationWarning,
@@ -75,6 +78,115 @@ populate_user = django.dispatch.Signal()
 # exceptions. Exceptions raised by handlers will be propagated out.
 # Passed arguments: context, user, exception
 ldap_error = django.dispatch.Signal()
+
+# Allows clients to react to the password policy information the server
+# returned for the authenticating user's bind (expired password, grace logins
+# left, ...). Only sent when AUTH_LDAP_PASSWORD_POLICY_CONTROL is enabled.
+# Passed arguments: ldap_user, request, policy
+password_policy = django.dispatch.Signal()
+
+
+class PasswordPolicyError(enum.IntEnum):
+    """
+    The error values of the password policy response control
+    (draft-behera-ldap-password-policy).
+    """
+
+    PASSWORD_EXPIRED = 0
+    ACCOUNT_LOCKED = 1
+    CHANGE_AFTER_RESET = 2
+    PASSWORD_MOD_NOT_ALLOWED = 3
+    MUST_SUPPLY_OLD_PASSWORD = 4
+    INSUFFICIENT_PASSWORD_QUALITY = 5
+    PASSWORD_TOO_SHORT = 6
+    PASSWORD_TOO_YOUNG = 7
+    PASSWORD_IN_HISTORY = 8
+    PASSWORD_TOO_LONG = 9
+
+
+class PasswordPolicy:
+    """
+    The password policy information returned by the server for one operation.
+
+    error is a PasswordPolicyError or None. time_before_expiration is in
+    seconds.
+    """
+
+    def __init__(
+        self, error=None, time_before_expiration=None, grace_authns_remaining=None
+    ):
+        self.error = error
+        self.time_before_expiration = time_before_expiration
+        self.grace_authns_remaining = grace_authns_remaining
+
+    @classmethod
+    def from_controls(cls, ctrls):
+        """
+        Returns a PasswordPolicy for the first password policy response
+        control in ctrls, or None if there isn't one or it carries no
+        information.
+        """
+        for ctrl in ctrls or []:
+            if isinstance(ctrl, PasswordPolicyControl):
+                break
+        else:
+            return None
+
+        error = ctrl.error
+        if error is not None:
+            try:
+                error = PasswordPolicyError(error)
+            except ValueError:
+                pass
+
+        if (
+            error is None
+            and ctrl.timeBeforeExpiration is None
+            and ctrl.graceAuthNsRemaining is None
+        ):
+            return None
+
+        return cls(error, ctrl.timeBeforeExpiration, ctrl.graceAuthNsRemaining)
+
+    @classmethod
+    def from_exception(cls, exception):
+        """
+        Returns the PasswordPolicy carried by an ldap.LDAPError, if any.
+        python-ldap includes response controls in errors since 3.3.0.
+        """
+        info = exception.args[0] if exception.args else None
+        if not isinstance(info, dict):
+            return None
+
+        try:
+            ctrls = DecodeControlTuples(info.get("ctrls") or [])
+        except Exception:
+            logger.warning(
+                "Could not decode the controls of %s", type(exception).__name__
+            )
+            return None
+
+        return cls.from_controls(ctrls)
+
+    def __repr__(self):
+        return (
+            "<PasswordPolicy error={!r} time_before_expiration={!r}"
+            " grace_authns_remaining={!r}>".format(
+                self.error, self.time_before_expiration, self.grace_authns_remaining
+            )
+        )
+
+
+class PasswordChangeError(Exception):
+    """
+    Raised by LDAPBackend.change_password when the password could not be
+    changed. password_policy holds the reason the server gave, if it gave one,
+    and the LDAPError that caused it, if any, is the exception's __cause__.
+    """
+
+    def __init__(self, message, password_policy=None):
+        super().__init__(message)
+        self.password_policy = password_policy
 
 
 _error_context_descriptions = {
@@ -221,6 +333,20 @@ class LDAPBackend:
         return ldap_user.populate_user()
 
     #
+    # Bonus API: change a user's password in the directory.
+    #
+
+    def change_password(self, username, old_password, new_password, *, request=None):
+        """
+        Changes the password of the given LDAP username with the Password Modify
+        extended operation (RFC 3062). request is only used like in
+        authenticate(): for a callable AUTH_LDAP_SERVER_URI and the ldap_error
+        signal. Raises PasswordChangeError on failure.
+        """
+        ldap_user = _LDAPUser(self, username=username.strip(), request=request)
+        ldap_user.change_password(old_password, new_password)
+
+    #
     # Hooks for subclasses
     #
 
@@ -293,6 +419,7 @@ class _LDAPUser:
     _group_permissions = None
     _connection = None
     _connection_bound = False
+    _password_policy = None
 
     #
     # Initialization
@@ -325,6 +452,7 @@ class _LDAPUser:
         obj._user_attrs = self._user_attrs
         obj._groups = self._groups
         obj._group_permissions = self._group_permissions
+        obj._password_policy = self._password_policy
 
         # The connection couldn't be copied even if we wanted to
         obj._connection = self._connection
@@ -444,6 +572,54 @@ class _LDAPUser:
 
         return user
 
+    def change_password(self, old_password, new_password):
+        """
+        Binds as the user with old_password and changes the password to
+        new_password with the Password Modify extended operation (RFC 3062).
+        The server hashes the new password according to its own configuration.
+        AUTH_LDAP_REQUIRE_GROUP and AUTH_LDAP_DENY_GROUP are checked first.
+        Raises PasswordChangeError on failure.
+        """
+        # An empty old password would be an unauthenticated bind, and without a
+        # new password the server generates one (RFC 3062) that nobody sees.
+        if not old_password or not new_password:
+            raise PasswordChangeError("the old and new passwords must not be empty.")
+
+        serverctrls = self._password_policy_controls()
+
+        try:
+            if self.dn is None:
+                raise self.AuthenticationFailed("failed to map the username to a DN.")
+
+            self._check_requirements()
+
+            if serverctrls:
+                self._bind_as(self.dn, old_password, serverctrls=serverctrls)
+            else:
+                self._bind_as(self.dn, old_password)
+
+            logger.debug("Changing the password of %s", self.dn)
+            connection = self._get_connection()
+            msgid = connection.passwd(
+                self.dn, old_password, new_password, serverctrls=serverctrls
+            )
+            # Not passwd_s(), which rejects a successful response that carries a
+            # responseName, as ApacheDS sends.
+            connection.extop_result(msgid, all=1, timeout=connection.timeout)
+        except self.AuthenticationFailed as e:
+            logger.debug("Password change failed for %s: %s", self._username, e)
+            raise PasswordChangeError("the password could not be changed.") from None
+        except ldap.LDAPError as e:
+            policy = PasswordPolicy.from_exception(e) if serverctrls else None
+            logger.debug(
+                "Password change failed for %s: %s (%r)", self._username, e, policy
+            )
+            raise PasswordChangeError(
+                "the password could not be changed.", policy
+            ) from e
+
+        logger.info("Changed the LDAP password of %s", self._username)
+
     #
     # Public properties (callbacks). These are all lazy for performance reasons.
     #
@@ -477,6 +653,13 @@ class _LDAPUser:
 
         return self._get_connection()
 
+    @property
+    def password_policy(self):
+        """
+        The PasswordPolicy the server returned for the user's bind, or None.
+        """
+        return self._password_policy
+
     #
     # Authentication
     #
@@ -489,18 +672,79 @@ class _LDAPUser:
         if self.dn is None:
             raise self.AuthenticationFailed("failed to map the username to a DN.")
 
+        serverctrls = self._password_policy_controls()
+
         try:
             sticky = self.settings.BIND_AS_AUTHENTICATING_USER
 
-            self._bind_as(self.dn, password, sticky=sticky)
-        except ldap.INVALID_CREDENTIALS:
-            raise self.AuthenticationFailed("user DN/password rejected by LDAP server.")
+            if serverctrls:
+                ctrls = self._bind_as(
+                    self.dn, password, sticky=sticky, serverctrls=serverctrls
+                )
+            else:
+                # With the setting off, keep working with code that replaces
+                # _bind_as without the serverctrls argument.
+                self._bind_as(self.dn, password, sticky=sticky)
+        except ldap.LDAPError as e:
+            # A failed bind leaves the connection unbound.
+            self._connection_bound = False
+            if serverctrls:
+                self._report_password_policy(PasswordPolicy.from_exception(e))
+            if isinstance(e, ldap.INVALID_CREDENTIALS):
+                raise self.AuthenticationFailed(
+                    "user DN/password rejected by LDAP server."
+                )
+            raise
+
+        if serverctrls:
+            policy = PasswordPolicy.from_controls(ctrls)
+            if policy is not None and policy.error in (
+                PasswordPolicyError.CHANGE_AFTER_RESET,
+                PasswordPolicyError.PASSWORD_EXPIRED,
+            ):
+                # The server only allows a password change on this connection.
+                # OpenDJ-derived servers report grace logins as passwordExpired
+                # on a successful bind and restrict the connection the same way.
+                self._connection_bound = False
+                self._report_password_policy(policy)
+                raise self.AuthenticationFailed(
+                    "the password must be changed before logging in."
+                )
+            self._report_password_policy(policy)
+
         if (
             self._using_simple_bind_mode()
             and sticky
             and self.settings.REFRESH_DN_ON_BIND
         ):
             self._user_dn = self._search_for_user_dn()
+
+    def _password_policy_controls(self):
+        """
+        The request controls to send with the user's bind and password change.
+        """
+        if self.settings.PASSWORD_POLICY_CONTROL:
+            return [PasswordPolicyControl()]
+
+        return None
+
+    def _report_password_policy(self, policy):
+        """
+        Records the password policy information from the user's bind and sends
+        the password_policy signal if there is any.
+        """
+        self._password_policy = policy
+
+        if policy is not None:
+            logger.debug("Password policy for %s: %r", self._username, policy)
+            password_policy.send(
+                type(self.backend),
+                ldap_user=self,
+                request=self._request,
+                policy=policy,
+            )
+
+        return policy
 
     def _load_user_attrs(self):
         if self.dn is not None:
@@ -867,7 +1111,7 @@ class _LDAPUser:
         """
         self._bind_as(self.settings.BIND_DN, self.settings.BIND_PASSWORD, sticky=True)
 
-    def _bind_as(self, bind_dn, bind_password, sticky=False):
+    def _bind_as(self, bind_dn, bind_password, sticky=False, serverctrls=None):
         """
         Binds to the LDAP server with the given credentials. This does not trap
         exceptions.
@@ -875,11 +1119,25 @@ class _LDAPUser:
         If sticky is True, then we will consider the connection to be bound for
         the life of this object. If False, then the caller only wishes to test
         the credentials, after which the connection will be considered unbound.
+
+        If serverctrls is given, they are sent with the bind and the response
+        controls are returned.
         """
         logger.debug("Binding as %s", bind_dn)
-        self._get_connection().simple_bind_s(bind_dn, bind_password)
+        connection = self._get_connection()
+        if serverctrls:
+            result = connection.simple_bind_s(
+                bind_dn, bind_password, serverctrls=serverctrls
+            )
+        else:
+            result = connection.simple_bind_s(bind_dn, bind_password)
 
         self._connection_bound = sticky
+
+        if serverctrls and isinstance(result, tuple) and len(result) == 4:
+            return result[3]
+
+        return []
 
     def _get_connection(self):
         """

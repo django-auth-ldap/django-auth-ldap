@@ -1,0 +1,199 @@
+dn: o=test
+objectClass: organization
+o: test
+
+dn: ou=people,o=test
+objectClass: organizationalUnit
+ou: people
+
+dn: ou=policies,o=test
+objectClass: organizationalUnit
+ou: policies
+
+dn: ou=groups,o=test
+objectClass: organizationalUnit
+ou: groups
+
+dn: cn=allowed,ou=groups,o=test
+objectClass: groupOfNames
+cn: allowed
+member: uid=erin,ou=people,o=test
+
+dn: cn=denied,ou=groups,o=test
+objectClass: groupOfNames
+cn: denied
+member: uid=dave,ou=people,o=test
+
+dn: cn=default,ou=policies,o=test
+objectClass: organizationalRole
+objectClass: pwdPolicy
+cn: default
+pwdAttribute: userPassword
+pwdMinLength: 8
+pwdCheckQuality: 2
+pwdAllowUserChange: TRUE
+pwdMustChange: TRUE
+pwdLockout: TRUE
+
+dn: cn=expired,ou=policies,o=test
+objectClass: organizationalRole
+objectClass: pwdPolicy
+cn: expired
+pwdAttribute: userPassword
+pwdMaxAge: 86400
+pwdGraceAuthNLimit: 2
+pwdAllowUserChange: TRUE
+
+dn: cn=expiring,ou=policies,o=test
+objectClass: organizationalRole
+objectClass: pwdPolicy
+cn: expiring
+pwdAttribute: userPassword
+pwdMaxAge: 2000000000
+pwdExpireWarning: 2000000000
+pwdAllowUserChange: TRUE
+
+dn: uid=alice,ou=people,o=test
+objectClass: inetOrgPerson
+cn: alice
+sn: alice
+uid: alice
+userPassword: password
+pwdPolicySubentry: cn=default,ou=policies,o=test
+
+dn: uid=bob,ou=people,o=test
+objectClass: inetOrgPerson
+cn: bob
+sn: bob
+uid: bob
+userPassword: password
+pwdPolicySubentry: cn=default,ou=policies,o=test
+
+dn: uid=expiring,ou=people,o=test
+objectClass: inetOrgPerson
+cn: expiring
+sn: expiring
+uid: expiring
+userPassword: password
+pwdChangedTime: 20200101000000Z
+pwdPolicySubentry: cn=expiring,ou=policies,o=test
+
+dn: uid=expired1,ou=people,o=test
+objectClass: inetOrgPerson
+cn: expired1
+sn: expired1
+uid: expired1
+userPassword: password
+pwdChangedTime: 20000101000000Z
+pwdPolicySubentry: cn=expired,ou=policies,o=test
+
+dn: uid=expired2,ou=people,o=test
+objectClass: inetOrgPerson
+cn: expired2
+sn: expired2
+uid: expired2
+userPassword: password
+pwdChangedTime: 20000101000000Z
+pwdPolicySubentry: cn=expired,ou=policies,o=test
+
+dn: uid=expired3,ou=people,o=test
+objectClass: inetOrgPerson
+cn: expired3
+sn: expired3
+uid: expired3
+userPassword: password
+pwdChangedTime: 20000101000000Z
+pwdPolicySubentry: cn=expired,ou=policies,o=test
+
+dn: uid=reset1,ou=people,o=test
+objectClass: inetOrgPerson
+cn: reset1
+sn: reset1
+uid: reset1
+userPassword: password
+pwdReset: TRUE
+pwdPolicySubentry: cn=default,ou=policies,o=test
+
+dn: uid=reset2,ou=people,o=test
+objectClass: inetOrgPerson
+cn: reset2
+sn: reset2
+uid: reset2
+userPassword: password
+pwdReset: TRUE
+pwdPolicySubentry: cn=default,ou=policies,o=test
+
+dn: uid=locked,ou=people,o=test
+objectClass: inetOrgPerson
+cn: locked
+sn: locked
+uid: locked
+userPassword: password
+pwdAccountLockedTime: 000001010000Z
+pwdPolicySubentry: cn=default,ou=policies,o=test
+
+dn: uid=carol,ou=people,o=test
+objectClass: inetOrgPerson
+cn: carol
+sn: carol
+uid: carol
+userPassword: password
+pwdPolicySubentry: cn=default,ou=policies,o=test
+
+dn: uid=dave,ou=people,o=test
+objectClass: inetOrgPerson
+cn: dave
+sn: dave
+uid: dave
+userPassword: password
+pwdPolicySubentry: cn=default,ou=policies,o=test
+
+dn: uid=erin,ou=people,o=test
+objectClass: inetOrgPerson
+cn: erin
+sn: erin
+uid: erin
+userPassword: password
+pwdPolicySubentry: cn=default,ou=policies,o=test
+
+dn: uid=gina,ou=people,o=test
+objectClass: inetOrgPerson
+cn: gina
+sn: gina
+uid: gina
+userPassword: password
+pwdPolicySubentry: cn=default,ou=policies,o=test
+
+dn: uid=henry,ou=people,o=test
+objectClass: inetOrgPerson
+cn: henry
+sn: henry
+uid: henry
+userPassword: password
+pwdPolicySubentry: cn=default,ou=policies,o=test
+
+dn: uid=ivan,ou=people,o=test
+objectClass: inetOrgPerson
+cn: ivan
+sn: ivan
+uid: ivan
+userPassword: password
+pwdPolicySubentry: cn=default,ou=policies,o=test
+
+dn: uid=expired4,ou=people,o=test
+objectClass: inetOrgPerson
+cn: expired4
+sn: expired4
+uid: expired4
+userPassword: password
+pwdChangedTime: 20000101000000Z
+pwdPolicySubentry: cn=expired,ou=policies,o=test
+
+dn: uid=expired5,ou=people,o=test
+objectClass: inetOrgPerson
+cn: expired5
+sn: expired5
+uid: expired5
+userPassword: password
+pwdChangedTime: 20000101000000Z
+pwdPolicySubentry: cn=expired,ou=policies,o=test

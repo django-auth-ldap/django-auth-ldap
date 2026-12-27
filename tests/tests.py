@@ -40,13 +40,24 @@ from django.core.exceptions import ImproperlyConfigured
 from django.test import TestCase
 from django.test.client import RequestFactory
 from django.test.utils import override_settings
+from ldap.controls.ppolicy import PasswordPolicyControl
 
-from django_auth_ldap.backend import LDAPBackend, ldap_error, populate_user
+from django_auth_ldap.backend import (
+    LDAPBackend,
+    PasswordChangeError,
+    PasswordPolicy,
+    PasswordPolicyError,
+    _LDAPUser,
+    ldap_error,
+    password_policy,
+    populate_user,
+)
 from django_auth_ldap.config import (
     GroupOfNamesType,
     LDAPGroupQuery,
     LDAPSearch,
     LDAPSearchUnion,
+    LDAPSettings,
     MemberDNGroupType,
     NestedMemberDNGroupType,
     PosixGroupType,
@@ -1657,6 +1668,19 @@ class LDAPTest(TestCase):
         authenticate(username="alice", password="password")
         mock.assert_not_called()
 
+    def test_password_policy_control_without_overlay(self):
+        self._init_settings(
+            USER_DN_TEMPLATE="uid=%(user)s,ou=people,o=test",
+            PASSWORD_POLICY_CONTROL=True,
+        )
+
+        with catch_signal(password_policy) as handler:
+            user = authenticate(username="alice", password="password")
+
+        self.assertEqual(user.username, "alice")
+        self.assertIsNone(user.ldap_user.password_policy)
+        handler.assert_not_called()
+
     @spy_ldap("start_tls_s")
     def test_start_tls(self, mock):
         self._init_settings(
@@ -1854,3 +1878,479 @@ class CustomGroupType(PosixGroupType):
             name = None
 
         return name
+
+
+PASSWORD_POLICY_SLAPD_CONF_TEMPLATE = r"""dn: cn=config
+objectClass: olcGlobal
+cn: config
+olcServerID: %(serverid)s
+olcLogLevel: %(loglevel)s
+olcAuthzRegexp: {0}"gidnumber=%(root_gid)s\+uidnumber=%(root_uid)s,cn=peercre
+ d,cn=external,cn=auth" "%(rootdn)s"
+olcTLSCACertificateFile: %(cafile)s
+olcTLSCertificateFile: %(servercert)s
+olcTLSCertificateKeyFile: %(serverkey)s
+olcTLSVerifyClient: try
+
+dn: cn=module,cn=config
+objectClass: olcModuleList
+cn: module
+olcModuleLoad: back_%(database)s
+olcModuleLoad: ppolicy
+
+dn: olcDatabase=%(database)s,cn=config
+objectClass: olcDatabaseConfig
+objectClass: olcMdbConfig
+olcDatabase: %(database)s
+olcSuffix: %(suffix)s
+olcRootDN: %(rootdn)s
+olcRootPW: %(rootpw)s
+olcDbDirectory: %(directory)s
+olcAccess: {0}to attrs=userPassword by self write by anonymous auth by * none
+olcAccess: {1}to * by * read
+
+dn: olcOverlay=ppolicy,olcDatabase={1}%(database)s,cn=config
+objectClass: olcOverlayConfig
+objectClass: olcPPolicyConfig
+olcOverlay: ppolicy
+# Needed for accountLocked. slapo-ppolicy(5) notes that it tells an attacker
+# the account is locked.
+olcPPolicyUseLockout: TRUE
+"""
+
+
+class PasswordPolicySlapdObject(slapdtest.SlapdObject):
+    """A slapd with the ppolicy overlay and an ACL that lets users change their
+    own password."""
+
+    slapd_conf_template = PASSWORD_POLICY_SLAPD_CONF_TEMPLATE
+
+
+class PasswordPolicyBackend(LDAPBackend):
+    settings_prefix = "AUTH_LDAP_PP_"
+
+
+class PasswordPolicyTest(TestCase):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        here = os.path.dirname(__file__)
+        cls.server = PasswordPolicySlapdObject()
+        cls.server.suffix = "o=test"
+        cls.server.openldap_schema_files = [
+            "core.ldif",
+            "cosine.ldif",
+            "inetorgperson.ldif",
+        ]
+        cls.server.start()
+        with open(os.path.join(here, "ppolicy.ldif")) as fp:
+            cls.server.slapadd(fp.read())
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.stop()
+        super().tearDownClass()
+
+    def setUp(self):
+        super().setUp()
+        cache.clear()
+        self._init_settings()
+
+    def _init_settings(self, prefix="AUTH_LDAP_", **kwargs):
+        kwargs.setdefault("SERVER_URI", self.server.ldap_uri)
+        kwargs.setdefault("USER_DN_TEMPLATE", "uid=%(user)s,ou=people,o=test")
+        kwargs.setdefault("PASSWORD_POLICY_CONTROL", True)
+        cm = override_settings(
+            **{prefix + key: value for key, value in kwargs.items()}
+        )
+        cm.enable()
+        self.addCleanup(cm.disable)
+
+    def _init_group_settings(self, **kwargs):
+        self._init_settings(
+            GROUP_SEARCH=LDAPSearch(
+                "ou=groups,o=test", ldap.SCOPE_SUBTREE, "(objectClass=groupOfNames)"
+            ),
+            GROUP_TYPE=GroupOfNamesType(),
+            **kwargs,
+        )
+
+    def _policy(self, handler):
+        handler.assert_called_once()
+        return handler.call_args.kwargs["policy"]
+
+    def test_control_off_by_default(self):
+        self.assertIs(LDAPSettings("AUTH_LDAP_UNSET_").PASSWORD_POLICY_CONTROL, False)
+
+    @spy_ldap("simple_bind_s")
+    def test_control_disabled(self, mock):
+        self._init_settings(PASSWORD_POLICY_CONTROL=False)
+
+        with catch_signal(password_policy) as handler:
+            user = authenticate(username="expiring", password="password")
+
+        self.assertEqual(user.username, "expiring")
+        self.assertIsNone(user.ldap_user.password_policy)
+        handler.assert_not_called()
+        mock.assert_called_once_with("uid=expiring,ou=people,o=test", "password")
+
+    @spy_ldap("simple_bind_s")
+    def test_control_only_on_user_bind(self, spy):
+        self._init_settings(
+            USER_DN_TEMPLATE=None,
+            USER_SEARCH=LDAPSearch(
+                "ou=people,o=test", ldap.SCOPE_SUBTREE, "(uid=%(user)s)"
+            ),
+        )
+
+        user = authenticate(username="alice", password="password")
+
+        self.assertEqual(user.username, "alice")
+        service_bind, user_bind = spy.call_args_list
+        self.assertEqual(service_bind, mock.call("", ""))
+        self.assertEqual(user_bind.args, ("uid=alice,ou=people,o=test", "password"))
+        (ctrl,) = user_bind.kwargs["serverctrls"]
+        self.assertIsInstance(ctrl, PasswordPolicyControl)
+        self.assertFalse(ctrl.criticality)
+
+    def test_no_policy_information(self):
+        with catch_signal(password_policy) as handler:
+            user = authenticate(username="alice", password="password")
+
+        self.assertEqual(user.username, "alice")
+        self.assertIsNone(user.ldap_user.password_policy)
+        handler.assert_not_called()
+
+    def test_wrong_password(self):
+        with catch_signal(password_policy) as handler:
+            user = authenticate(username="alice", password="wrong")
+
+        self.assertIsNone(user)
+        handler.assert_not_called()
+
+    def test_server_down(self):
+        self._init_settings(SERVER_URI="ldap://127.0.0.1:1")
+
+        with catch_signal(password_policy) as policy_handler:
+            with catch_signal(ldap_error) as error_handler:
+                user = authenticate(username="alice", password="password")
+
+        self.assertIsNone(user)
+        policy_handler.assert_not_called()
+        error_handler.assert_called_once()
+        self.assertEqual(error_handler.call_args.kwargs["context"], "authenticate")
+        self.assertIsInstance(
+            error_handler.call_args.kwargs["exception"], ldap.SERVER_DOWN
+        )
+
+    def test_expiring(self):
+        request = RequestFactory().get("/")
+        with catch_signal(password_policy) as handler:
+            user = authenticate(request, username="expiring", password="password")
+
+        self.assertEqual(user.username, "expiring")
+        policy = self._policy(handler)
+        self.assertIsNone(policy.error)
+        self.assertGreater(policy.time_before_expiration, 0)
+        self.assertIsNone(policy.grace_authns_remaining)
+        self.assertIs(user.ldap_user.password_policy, policy)
+        self.assertEqual(
+            handler.call_args.kwargs,
+            {
+                "signal": password_policy,
+                "sender": LDAPBackend,
+                "ldap_user": user.ldap_user,
+                "request": request,
+                "policy": policy,
+            },
+        )
+        self.assertIs(handler.call_args.kwargs["ldap_user"], user.ldap_user)
+
+    def test_signal_sender_is_backend_subclass(self):
+        self._init_settings(prefix="AUTH_LDAP_PP_")
+
+        with catch_signal(password_policy) as handler:
+            user = PasswordPolicyBackend().authenticate(
+                None, username="expiring", password="password"
+            )
+
+        self.assertEqual(user.username, "expiring")
+        handler.assert_called_once()
+        self.assertIs(handler.call_args.kwargs["sender"], PasswordPolicyBackend)
+
+    def test_password_policy_survives_deepcopy(self):
+        user = authenticate(username="expiring", password="password")
+
+        copied = deepcopy(user)
+
+        self.assertIs(
+            copied.ldap_user.password_policy, user.ldap_user.password_policy
+        )
+
+    def test_grace_logins(self):
+        for remaining in (1, 0):
+            with catch_signal(password_policy) as handler:
+                user = authenticate(username="expired1", password="password")
+
+            self.assertEqual(user.username, "expired1")
+            policy = self._policy(handler)
+            self.assertIsNone(policy.error)
+            self.assertEqual(policy.grace_authns_remaining, remaining)
+
+        with catch_signal(password_policy) as handler:
+            user = authenticate(username="expired1", password="password")
+
+        self.assertIsNone(user)
+        self.assertIs(self._policy(handler).error, PasswordPolicyError.PASSWORD_EXPIRED)
+
+    def test_grace_login_bind_as_user(self):
+        self._init_settings(BIND_AS_AUTHENTICATING_USER=True)
+
+        with catch_signal(password_policy) as handler:
+            user = authenticate(username="expired5", password="password")
+
+        self.assertEqual(user.username, "expired5")
+        self.assertEqual(self._policy(handler).grace_authns_remaining, 1)
+
+    def test_change_after_reset(self):
+        with catch_signal(password_policy) as handler:
+            user = authenticate(username="reset1", password="password")
+
+        self.assertIsNone(user)
+        self.assertIs(
+            self._policy(handler).error, PasswordPolicyError.CHANGE_AFTER_RESET
+        )
+
+    def test_change_after_reset_bind_as_user(self):
+        self._init_settings(BIND_AS_AUTHENTICATING_USER=True)
+
+        with catch_signal(password_policy) as handler:
+            user = authenticate(username="reset1", password="password")
+
+        self.assertIsNone(user)
+        self.assertIs(
+            self._policy(handler).error, PasswordPolicyError.CHANGE_AFTER_RESET
+        )
+
+    def test_expired_on_successful_bind(self):
+        """
+        OpenDJ-derived servers report a grace login as passwordExpired on a
+        successful bind and restrict the connection.
+        """
+        original = _LDAPUser._bind_as
+
+        def _bind_as(self, bind_dn, bind_password, sticky=False, serverctrls=None):
+            ctrls = original(
+                self, bind_dn, bind_password, sticky=sticky, serverctrls=serverctrls
+            )
+            if not serverctrls:
+                return ctrls
+            ctrl = PasswordPolicyControl()
+            ctrl.error = 0
+            ctrl.graceAuthNsRemaining = 1
+            return [ctrl]
+
+        with mock.patch.object(_LDAPUser, "_bind_as", _bind_as):
+            with catch_signal(password_policy) as handler:
+                user = authenticate(username="alice", password="password")
+
+        self.assertIsNone(user)
+        policy = self._policy(handler)
+        self.assertIs(policy.error, PasswordPolicyError.PASSWORD_EXPIRED)
+        self.assertEqual(policy.grace_authns_remaining, 1)
+
+    def test_account_locked(self):
+        with catch_signal(password_policy) as handler:
+            user = authenticate(username="locked", password="password")
+
+        self.assertIsNone(user)
+        self.assertIs(self._policy(handler).error, PasswordPolicyError.ACCOUNT_LOCKED)
+
+    def test_change_password(self):
+        get_backend().change_password(" bob ", "password", "a new password")
+
+        self.assertIsNone(authenticate(username="bob", password="password"))
+        user = authenticate(username="bob", password="a new password")
+        self.assertEqual(user.username, "bob")
+
+    def test_change_password_request_reaches_server_uri(self):
+        request = RequestFactory().get("/")
+        cb_mock = mock.Mock(return_value=self.server.ldap_uri)
+        self._init_settings(SERVER_URI=lambda request: cb_mock(request))
+
+        get_backend().change_password(
+            "henry", "password", "a new password", request=request
+        )
+
+        cb_mock.assert_called_with(request)
+
+    def test_change_password_with_user_search(self):
+        self._init_settings(
+            USER_DN_TEMPLATE=None,
+            USER_SEARCH=LDAPSearch(
+                "ou=people,o=test", ldap.SCOPE_SUBTREE, "(uid=%(user)s)"
+            ),
+        )
+        get_backend().change_password("expired3", "password", "a new password")
+
+        with catch_signal(password_policy) as handler:
+            user = authenticate(username="expired3", password="a new password")
+
+        self.assertEqual(user.username, "expired3")
+        handler.assert_not_called()
+
+    def test_change_password_after_reset(self):
+        get_backend().change_password("reset2", "password", "a new password")
+
+        with catch_signal(password_policy) as handler:
+            user = authenticate(username="reset2", password="a new password")
+
+        self.assertEqual(user.username, "reset2")
+        handler.assert_not_called()
+
+    def test_change_password_during_grace(self):
+        with catch_signal(password_policy) as handler:
+            authenticate(username="expired2", password="password")
+        self.assertEqual(self._policy(handler).grace_authns_remaining, 1)
+
+        get_backend().change_password("expired2", "password", "a new password")
+
+        with catch_signal(password_policy) as handler:
+            user = authenticate(username="expired2", password="a new password")
+        self.assertEqual(user.username, "expired2")
+        handler.assert_not_called()
+
+    def test_change_password_grace_used_up(self):
+        for _ in range(2):
+            authenticate(username="expired4", password="password")
+
+        with self.assertRaises(PasswordChangeError) as cm:
+            get_backend().change_password("expired4", "password", "a new password")
+
+        self.assertIs(
+            cm.exception.password_policy.error, PasswordPolicyError.PASSWORD_EXPIRED
+        )
+        self.assertIsInstance(cm.exception.__cause__, ldap.INVALID_CREDENTIALS)
+
+    def test_change_password_too_short(self):
+        with self.assertRaises(PasswordChangeError) as cm:
+            get_backend().change_password("alice", "password", "short")
+
+        self.assertIs(
+            cm.exception.password_policy.error, PasswordPolicyError.PASSWORD_TOO_SHORT
+        )
+        self.assertIsInstance(cm.exception.__cause__, ldap.CONSTRAINT_VIOLATION)
+
+    def test_change_password_too_short_without_control(self):
+        self._init_settings(PASSWORD_POLICY_CONTROL=False)
+
+        with self.assertRaises(PasswordChangeError) as cm:
+            get_backend().change_password("alice", "password", "short")
+
+        self.assertIsNone(cm.exception.password_policy)
+        self.assertIsInstance(cm.exception.__cause__, ldap.CONSTRAINT_VIOLATION)
+
+    @spy_ldap("simple_bind_s")
+    def test_change_password_empty_passwords(self, spy):
+        for old_password, new_password in [
+            ("", "a new password"),
+            (None, "a new password"),
+            ("password", ""),
+            ("password", None),
+        ]:
+            with self.subTest(old_password=old_password, new_password=new_password):
+                with self.assertRaises(PasswordChangeError) as cm:
+                    get_backend().change_password("alice", old_password, new_password)
+                self.assertIsNone(cm.exception.password_policy)
+                self.assertIsNone(cm.exception.__cause__)
+
+        spy.assert_not_called()
+        self.assertEqual(
+            authenticate(username="alice", password="password").username, "alice"
+        )
+
+    def test_change_password_response_name(self):
+        """
+        Some servers (ApacheDS) set the responseName of the Password Modify
+        response, which python-ldap's passwd_s() rejects after the change.
+        """
+        original = ldap.ldapobject.SimpleLDAPObject.extop_result
+
+        def extop_result(self, *args, **kwargs):
+            _, value = original(self, *args, **kwargs)
+            return "1.3.6.1.4.1.4203.1.11.1", value
+
+        with mock.patch.object(
+            ldap.ldapobject.SimpleLDAPObject, "extop_result", extop_result
+        ):
+            get_backend().change_password("gina", "password", "a new password")
+
+        user = authenticate(username="gina", password="a new password")
+        self.assertEqual(user.username, "gina")
+
+    def test_change_password_bind_override_without_serverctrls(self):
+        self._init_settings(PASSWORD_POLICY_CONTROL=False)
+
+        def _bind_as(_self, bind_dn, bind_password, sticky=False):
+            _self._get_connection().simple_bind_s(bind_dn, bind_password)
+            _self._connection_bound = sticky
+
+        with mock.patch.object(_LDAPUser, "_bind_as", _bind_as):
+            get_backend().change_password("ivan", "password", "a new password")
+
+        user = authenticate(username="ivan", password="a new password")
+        self.assertEqual(user.username, "ivan")
+
+    def test_change_password_require_group(self):
+        self._init_group_settings(REQUIRE_GROUP="cn=allowed,ou=groups,o=test")
+
+        with self.assertRaises(PasswordChangeError) as cm:
+            get_backend().change_password("carol", "password", "a new password")
+        self.assertIsNone(cm.exception.__cause__)
+
+        get_backend().change_password("erin", "password", "a new password")
+
+        self._init_settings(REQUIRE_GROUP=None)
+        self.assertEqual(
+            authenticate(username="carol", password="password").username, "carol"
+        )
+        self.assertEqual(
+            authenticate(username="erin", password="a new password").username, "erin"
+        )
+
+    def test_change_password_deny_group(self):
+        self._init_group_settings(DENY_GROUP="cn=denied,ou=groups,o=test")
+
+        with self.assertRaises(PasswordChangeError) as cm:
+            get_backend().change_password("dave", "password", "a new password")
+        self.assertIsNone(cm.exception.__cause__)
+
+        self._init_settings(DENY_GROUP=None)
+        self.assertEqual(
+            authenticate(username="dave", password="password").username, "dave"
+        )
+
+    def test_change_password_wrong_old_password(self):
+        with self.assertRaises(PasswordChangeError) as cm:
+            get_backend().change_password("alice", "wrong", "a new password")
+
+        self.assertIsNone(cm.exception.password_policy)
+        self.assertIsInstance(cm.exception.__cause__, ldap.INVALID_CREDENTIALS)
+
+    def test_change_password_unknown_user(self):
+        self._init_settings(
+            USER_DN_TEMPLATE=None,
+            USER_SEARCH=LDAPSearch(
+                "ou=people,o=test", ldap.SCOPE_SUBTREE, "(uid=%(user)s)"
+            ),
+        )
+
+        with self.assertRaises(PasswordChangeError) as cm:
+            get_backend().change_password("nobody", "password", "a new password")
+
+        self.assertIsNone(cm.exception.password_policy)
+        self.assertIsNone(cm.exception.__cause__)
+
+    def test_policy_from_exception_without_info(self):
+        self.assertIsNone(PasswordPolicy.from_exception(ldap.LDAPError("text")))
+        self.assertIsNone(PasswordPolicy.from_exception(ldap.LDAPError()))

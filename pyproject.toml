@@ -62,5 +62,11 @@ requires = [
 ]
 build-backend = "setuptools.build_meta"
 
+[dependency-groups]
+docs = [
+    "setuptools-scm>=10.3.4",
+    "sphinx-rtd-theme>=3.1.1",
+]
+
 [tool.setuptools_scm]
 write_to = "django_auth_ldap/version.py"

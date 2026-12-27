@@ -2,6 +2,12 @@
 version: 2
 build:
   os: ubuntu-lts-latest
+  apt_packages:
+    - build-essential
+    - ldap-utils
+    - libldap2-dev
+    - libsasl2-dev
+    - python3-dev
   tools:
     python: latest
   jobs:
@@ -9,6 +15,8 @@ build:
       - git fetch --unshallow || true
 python:
   install:
-    - requirements: docs/requirements.txt
+    - method: uv
+      command: sync
+      groups: [docs]
 sphinx:
   configuration: docs/conf.py
